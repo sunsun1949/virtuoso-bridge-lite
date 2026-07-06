@@ -244,7 +244,11 @@ class MasterAgent:
         return "I've completed the analysis but reached the conversation limit. Please review the results above."
 
     def chat_stream(self, user_message: str):
-        """Generator that yields partial responses as they arrive.
+        """Generator that yields real-time streaming responses.
+
+        Text tokens are yielded as they arrive from the LLM (real-time
+        token-by-token streaming).  Tool calls are yielded when execution
+        starts/completes.
 
         Yields dicts: {"type": "text", "content": "..."}
                      {"type": "tool_call", "name": "...", "input": {...}}
@@ -254,45 +258,63 @@ class MasterAgent:
         messages = self._build_messages(user_message)
 
         for _turn in range(15):
-            response = self._client.chat(
+            # Stream blocks from the LLM in real time
+            raw_blocks: list[Any] = []   # ordered ContentBlock list for building the assistant message
+            tool_calls: list[Any] = []
+            current_text: str = ""
+
+            for block in self._client.chat_stream(
                 model=self._model,
                 system_prompt=self._system_prompt,
                 tools=SPAWN_TOOLS,
                 messages=messages,
-            )
-
-            text_blocks = []
-            tool_calls = []
-
-            for block in response.content:
+            ):
                 if block.type == "text":
-                    text_blocks.append(block.text)
+                    current_text += block.text
+                    raw_blocks.append(block)
                     yield {"type": "text", "content": block.text}
                 elif block.type == "tool_use":
+                    # Flush any accumulated text before the tool call
+                    if current_text:
+                        current_text = ""
+                    raw_blocks.append(block)
                     tool_calls.append(block)
 
-            # Build assistant message
-            assistant_content = []
-            for block in response.content:
-                if block.type == "text":
-                    assistant_content.append({"type": "text", "text": block.text})
-                elif block.type == "tool_use":
+            # Build the assistant message from assembled blocks
+            assistant_content: list[dict] = []
+            merged_text = ""
+            for b in raw_blocks:
+                if b.type == "text":
+                    merged_text += b.text
+                elif b.type == "tool_use":
+                    # Flush merged text before the tool_use block
+                    if merged_text:
+                        assistant_content.append({"type": "text", "text": merged_text})
+                        merged_text = ""
                     assistant_content.append({
                         "type": "tool_use",
-                        "id": block.id,
-                        "name": block.name,
-                        "input": block.input,
+                        "id": b.id,
+                        "name": b.name,
+                        "input": b.input,
                     })
+            if merged_text:
+                assistant_content.append({"type": "text", "text": merged_text})
+
             messages.append({"role": "assistant", "content": assistant_content})
 
             if not tool_calls:
-                reply = "\n".join(text_blocks)
+                # Collect full reply text for history
+                reply_parts = []
+                for b in raw_blocks:
+                    if b.type == "text":
+                        reply_parts.append(b.text)
+                reply = "".join(reply_parts)
                 self.history.append(ChatTurn(role="user", content=user_message))
                 self.history.append(ChatTurn(role="assistant", content=reply))
                 yield {"type": "done"}
                 return
 
-            # Execute tools
+            # Execute tools (non-streaming — they run locally)
             tool_results = []
             for tc in tool_calls:
                 yield {"type": "tool_call", "name": tc.name, "input": tc.input}

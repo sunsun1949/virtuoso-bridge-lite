@@ -19,6 +19,7 @@ from __future__ import annotations
 import logging
 import os
 from dataclasses import dataclass, field
+from collections.abc import Generator
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -248,6 +249,42 @@ class _AnthropicBackend:
         )
         return LLMResponse(content=blocks, usage=usage)
 
+    def chat_stream(
+        self,
+        model: str,
+        system_prompt: str,
+        tools: list[dict],
+        messages: list[dict],
+        max_tokens: int = 4096,
+    ) -> Generator[ContentBlock, None, None]:
+        """Stream response, yielding ContentBlock objects as they arrive.
+
+        Text blocks are yielded as deltas (small chunks).  Tool-use blocks
+        are yielded as complete blocks once the full tool input has been
+        received.
+        """
+        with self._client.messages.stream(
+            model=model,
+            max_tokens=max_tokens,
+            system=system_prompt,
+            tools=_tools_to_anthropic(tools) if tools else None,
+            messages=_messages_to_anthropic(messages),
+        ) as stream:
+            for event in stream:
+                # Text deltas — yield immediately for real-time display
+                if event.type == "text":
+                    yield ContentBlock(type="text", text=event.text)
+                # Content block complete — tool_use blocks are fully formed
+                elif event.type == "content_block_stop":
+                    cb = event.content_block
+                    if cb.type == "tool_use":
+                        yield ContentBlock(
+                            type="tool_use",
+                            id=cb.id,
+                            name=cb.name,
+                            input=cb.input,
+                        )
+
 
 class _OpenAIBackend:
     """OpenAI-compatible API backend (DeepSeek, GPT, etc.)."""
@@ -306,6 +343,77 @@ class _OpenAIBackend:
             output_tokens=getattr(response.usage, "completion_tokens", 0),
         )
         return LLMResponse(content=blocks, usage=usage)
+
+    def chat_stream(
+        self,
+        model: str,
+        system_prompt: str,
+        tools: list[dict],
+        messages: list[dict],
+        max_tokens: int = 4096,
+    ) -> Generator[ContentBlock, None, None]:
+        """Stream response, yielding ContentBlock objects as they arrive.
+
+        Text deltas are yielded immediately.  Tool-call chunks are
+        accumulated across multiple stream events and yielded as complete
+        ``ContentBlock(type="tool_use")`` once ``finish_reason`` signals
+        completion.
+        """
+        openai_tools = _tools_to_openai(tools) if tools else None
+        openai_msgs = _messages_to_openai(messages, system_prompt)
+
+        kwargs: dict[str, Any] = {
+            "model": model,
+            "max_tokens": max_tokens,
+            "messages": openai_msgs,
+            "stream": True,
+        }
+        if openai_tools:
+            kwargs["tools"] = openai_tools
+
+        stream = self._client.chat.completions.create(**kwargs)
+
+        # Per-index accumulators for streaming tool calls
+        tc_acc: dict[int, dict[str, str]] = {}  # index → {id, name, arguments}
+
+        for chunk in stream:
+            choice = chunk.choices[0]
+            delta = choice.delta
+
+            # Text delta — yield immediately
+            if delta.content:
+                yield ContentBlock(type="text", text=delta.content)
+
+            # Tool-call deltas — accumulate by index
+            if delta.tool_calls:
+                for tc_delta in delta.tool_calls:
+                    idx = tc_delta.index
+                    if idx not in tc_acc:
+                        tc_acc[idx] = {"id": "", "name": "", "arguments": ""}
+                    acc = tc_acc[idx]
+                    if tc_delta.id:
+                        acc["id"] = tc_delta.id
+                    if tc_delta.function:
+                        if tc_delta.function.name:
+                            acc["name"] = tc_delta.function.name
+                        if tc_delta.function.arguments:
+                            acc["arguments"] += tc_delta.function.arguments
+
+            # Tool calls complete — yield accumulated blocks
+            if choice.finish_reason == "tool_calls":
+                import json
+                for idx in sorted(tc_acc.keys()):
+                    acc = tc_acc[idx]
+                    try:
+                        input_data = json.loads(acc["arguments"])
+                    except (json.JSONDecodeError, ValueError):
+                        input_data = {}
+                    yield ContentBlock(
+                        type="tool_use",
+                        id=acc["id"],
+                        name=acc["name"],
+                        input=input_data,
+                    )
 
 
 # ===================================================================
@@ -369,6 +477,37 @@ class LLMClient:
     ) -> LLMResponse:
         model = model or _resolve_model(self.provider)
         return self._backend.chat(
+            model=model,
+            system_prompt=system_prompt,
+            tools=tools or [],
+            messages=messages or [],
+            max_tokens=max_tokens,
+        )
+
+    def chat_stream(
+        self,
+        *,
+        model: str | None = None,
+        system_prompt: str = "",
+        tools: list[dict] | None = None,
+        messages: list[dict] | None = None,
+        max_tokens: int = 4096,
+    ) -> Generator[ContentBlock, None, None]:
+        """Stream response, yielding ContentBlock objects as they arrive.
+
+        Text blocks are yielded as deltas (real-time token streaming).
+        Tool-use blocks are yielded as complete blocks when fully received.
+
+        Usage::
+
+            for block in client.chat_stream(messages=[...], tools=[...]):
+                if block.type == "text":
+                    print(block.text, end="", flush=True)
+                elif block.type == "tool_use":
+                    print(f"\\nTool: {block.name}({block.input})")
+        """
+        model = model or _resolve_model(self.provider)
+        yield from self._backend.chat_stream(
             model=model,
             system_prompt=system_prompt,
             tools=tools or [],
